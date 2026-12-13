@@ -40,8 +40,8 @@ ENTRY(Reset_Handler)
 _estack = ORIGIN(RAM) + LENGTH(RAM); /* end of "RAM" Ram type memory */
 
 /* 本工程不使用 malloc，堆设为 0；当前调用深度栈占用 <256 B，保留 512 B */
-_Min_Heap_Size = 0x0; /* required amount of heap */
-_Min_Stack_Size = 0x200; /* required amount of stack */
+_Min_Heap_Size = 0x0; /* FreeRTOS uses its own heap_4 static heap */
+_Min_Stack_Size = 0x400; /* main/interrupt stack before and during scheduler */
 
 /* Memories definition */
 MEMORY

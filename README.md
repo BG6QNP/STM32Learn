@@ -1,7 +1,7 @@
-# STM32F103C8T6 + MPU6050 3D 陀螺仪
+# STM32F103C8T6 + MPU6050 + FreeRTOS 3D 陀螺仪
 
 C8T6 读取 MPU6050，经过互补滤波后，用 SSD1306 OLED 显示一个跟随姿态旋转的 3D 陀螺仪：左侧三个嵌套圆环，右侧 Pitch / Roll / Yaw。
-只使用 ST-Link，不需要 USB 转串口。
+固件使用 FreeRTOS 10.3.1，三个任务分别负责传感器、显示和 LED；只使用 ST-Link，不需要 USB 转串口。
 
 ## 接线
 
@@ -50,7 +50,30 @@ C8T6 读取 MPU6050，经过互补滤波后，用 SSD1306 OLED 显示一个跟�
 - 默认系数 `ATTITUDE_ALPHA = 0.98`；
 - Yaw 只由陀螺仪 Z 轴积分得到，没有磁力计，因此是**相对航向**，会缓慢漂移。
 
-主循环按 10 ms 调度采样；整屏刷新期间 I2C 会阻塞约 25 ms，所以实际滤波更新率约 30–60 Hz。3D 陀螺仪刷新约 30 FPS，已经接近 400 kHz I2C 整屏刷新的实用上限。
+传感器任务每 10 ms 采样一次；整屏刷新期间 I2C 会阻塞约 25 ms，所以实际滤波更新率约 30–60 Hz。3D 陀螺仪刷新约 30 FPS，已经接近 400 kHz I2C 整屏刷新的实用上限。
+
+## FreeRTOS 任务
+
+| 任务 | 优先级 | 栈（words） | 周期 | 职责 |
+|---|---:|---:|---:|---|
+| `SensorTask` | 3 | 192 | 10 ms | 读取 MPU6050、互补滤波、发布最新姿态 |
+| `DisplayTask` | 2 | 192 | 33 ms | 读取最新姿态、刷新 3D 陀螺仪 |
+| `LedTask` | 1 | 96 | 500 ms | PC13 心跳 |
+| Idle | 0 | 96 | — | FreeRTOS 空闲任务 |
+
+- 队列长度 1，传感器任务用 `xQueueOverwrite()` 发布最新值；
+- 显示任务用 `xQueuePeek()` 读取，不阻塞、不丢最新帧；
+- 使用 `vTaskDelayUntil()` 保证周期不漂移；
+- FreeRTOS tick 和 HAL tick 共用 SysTick，`src/systick.S` 同时调用 `HAL_IncTick()` 和 `App_RtosTick()`。
+
+FreeRTOS 配置位于 `include/FreeRTOSConfig.h`：
+
+- 动态分配 + `heap_4`，FreeRTOS 堆 5 KB；
+- `configTICK_RATE_HZ = 1000`；
+- 不使用软件定时器、事件组、流缓冲、互斥锁，减少 Flash/RAM；
+- 开启栈溢出检查和 malloc 失败钩子。
+
+本地 FreeRTOS 源码只保留 `tasks.c`、`list.c`、`queue.c`、Cortex-M3 端口和 `heap_4.c`，没有引入多余模块。
 
 ## 屏幕内容
 
@@ -90,22 +113,26 @@ pio run -t upload
 ## 代码结构
 
 ```text
-src/main.c                 # 应用流程：采样、滤波、显示、心跳
+src/main.c                 # 硬件初始化、创建任务、启动调度器
+src/app_tasks.c            # FreeRTOS 任务、队列、钩子
 src/board.c                # 板级：时钟、GPIO、I2C1/I2C2、OLED
 src/mpu6050.c              # MPU6050 驱动：初始化、读取、角度计算
 src/attitude_filter.c      # 互补滤波：Pitch/Roll/Yaw
 src/attitude_view.c        # 3D 陀螺仪绘制、屏幕布局
 src/text_format.c          # 轻量定点数字格式化（不依赖 printf）
-src/systick.S              # SysTick 中断入口（不参与 LTO）
+src/systick.S              # SysTick：HAL tick + RTOS tick
+include/app_tasks.h        # 任务接口和姿态消息结构
+include/FreeRTOSConfig.h   # FreeRTOS 配置
 include/board.h            # 板级接口和 I2C 句柄
 include/mpu6050.h          # 传感器数据结构和接口
 include/attitude_filter.h  # 姿态状态和滤波接口
 include/attitude_view.h    # 姿态视图接口
 include/text_format.h      # 数字格式化接口
 
+lib/FreeRTOS/              # 本地 FreeRTOS 10.3.1（仅 Cortex-M3 所需文件）
 lib/ssd1306/               # SSD1306 OLED 驱动（MIT）
 include/ssd1306_conf.h     # OLED 尺寸、I2C 句柄、字体配置
-ldscripts/STM32F103C8TX_FLASH.ld  # 自定义链接脚本（堆 0 / 栈 512 B）
+ldscripts/STM32F103C8TX_FLASH.ld  # 自定义链接脚本（FreeRTOS 堆内部分配，主栈 1 KB）
 tools/attach-stlink.sh     # WSL2 挂载 ST-Link
 ```
 
@@ -113,11 +140,13 @@ tools/attach-stlink.sh     # WSL2 挂载 ST-Link
 
 | 项目 | 大小 |
 |---|---:|
-| Flash（实际烧录） | 约 20.9 KB（31.9%） |
-| 静态 RAM | 约 1.35 KB（6.6%） |
-| RAM 总预留（含栈） | 约 1.87 KB（9.1%） |
+| Flash（实际烧录） | 约 25.6 KB（39.1%） |
+| 静态 RAM | 约 6.76 KB（33.0%） |
+| RAM 总预留（含主栈） | 约 7.8 KB（38.0%） |
 
-PlatformIO 显示 Flash 约 20.2 KiB（20672 B），因为它没有统计 268 B 中断向量表；实际 `firmware.bin` 为 20948 B。
+- 静态 RAM 中包含 5 KB FreeRTOS 堆；
+- 任务栈从 FreeRTOS 堆中动态分配；
+- PlatformIO 显示 Flash 约 24.7 KiB（25328 B），因为它没有统计 268 B 中断向量表；实际 `firmware.bin` 为 25608 B。
 
 ## 调参
 
@@ -127,8 +156,10 @@ PlatformIO 显示 Flash 约 20.2 KiB（20672 B），因为它没有统计 268 B 
 - 三个圆环半径：`src/attitude_view.c` 中 `draw_gyroscope()` 里的 `19.0f / 15.5f / 12.0f`
 - 透视强度：`src/attitude_view.c` 中的 `PERSPECTIVE_STRENGTH`（默认 `0.22f`）
 - 正面节点加粗阈值：`draw_ring()` 中的 `depth > 0.45f`
-- 采样频率：`src/main.c` 中的 10 ms 周期
-- 显示频率：`src/main.c` 中的 33 ms 周期
+- 采样频率：`src/app_tasks.c` 中的 `SENSOR_PERIOD_MS`
+- 显示频率：`src/app_tasks.c` 中的 `DISPLAY_PERIOD_MS`
+- 任务栈和优先级：`src/app_tasks.c` 顶部的宏
+- FreeRTOS 堆大小和 tick：`include/FreeRTOSConfig.h`
 
 ## 常见问题
 

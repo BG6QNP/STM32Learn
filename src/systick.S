@@ -6,7 +6,9 @@
  * 如果 SysTick_Handler 写在 C 文件里，可能被 LTO 丢掉，
  * 导致 SysTick 中断跳到 Default_Handler 死循环。
  *
- * HAL_Delay()/HAL_GetTick() 依赖 HAL_IncTick()，这里直接尾跳到它。
+ * HAL_Delay()/HAL_GetTick() 依赖 HAL_IncTick()；
+ * FreeRTOS 运行后还需要调用 xPortSysTickHandler()。
+ * 调度器启动前由 App_RtosTick() 自动跳过 RTOS tick。
  */
 
     .syntax unified
@@ -18,5 +20,8 @@
     .type SysTick_Handler, %function
     .thumb_func
 SysTick_Handler:
-    b HAL_IncTick
+    push {lr}
+    bl HAL_IncTick
+    bl App_RtosTick
+    pop {pc}
     .size SysTick_Handler, . - SysTick_Handler
